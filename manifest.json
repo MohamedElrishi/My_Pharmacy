@@ -1,0 +1,28 @@
+{
+  "name": "صيدليتي الذكية — تشخيص أولي وإدارة مخزون",
+  "short_name": "صيدليتي",
+  "description": "تطبيق صيدلية ذكي بالعربية يعمل دون إنترنت لتقييم الأعراض أولياً، فحص السلامة والتعارضات الدوائية، حاسبة جرعات الأطفال، إدارة التشغيلات FEFO، والباركود.",
+  "lang": "ar",
+  "dir": "rtl",
+  "display": "standalone",
+  "orientation": "any",
+  "start_url": "./pharmacy_app.html",
+  "scope": "./",
+  "theme_color": "#0d7a5f",
+  "background_color": "#f5f7fa",
+  "categories": ["medical", "health", "productivity"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

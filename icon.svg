@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="صيدليتي الذكية">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f9473"/>
+      <stop offset="100%" stop-color="#0a5e4a"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="64" y="64" width="384" height="384" rx="80" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="18"/>
+  <path d="M220 132h72v88h88v72h-88v88h-72v-88h-88v-72h88z" fill="#ffffff"/>
+</svg>
