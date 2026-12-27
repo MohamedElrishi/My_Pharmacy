@@ -1,7 +1,7 @@
 /* Smart Pharmacy PWA Service Worker — Cache-First with safe versioned updates */
 'use strict';
 
-const CACHE_NAME = 'smart-pharmacy-pwa-v3.0.0';
+const CACHE_NAME = 'smart-pharmacy-pwa-v3.1.0';
 const CORE_ASSETS = [
   './pharmacy_app.html',
   './manifest.json',

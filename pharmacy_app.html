@@ -913,6 +913,9 @@
               </div>
             </div>
 
+            <!-- Clinical Triage Card (WWHAM / SCHOLAR-MAC + Centor / FeverPAIN) -->
+            <div id="clinicalTriageCard" class="surface-card p-4 space-y-3 hidden"></div>
+
             <!-- Patient Safety Profile -->
             <div class="surface-card p-4 space-y-3">
               <div class="flex items-center justify-between gap-2">
@@ -2726,6 +2729,11 @@
       lastNlpReport: null,
       lastAssessment: null,
       emergencyLoggedId: null,
+      triage: {
+        answers: {},
+        centor: { noCough: null, lymph: false, fever38: false, exudate: false },
+        feverPain: { fever24: false, purulence: false, rapidAttend: null, severeInflam: false, noCoughCoryza: null }
+      },
       basket: [], // [{ medId, qty, batchId }]
       inventory: [],
       history: [],
@@ -4070,6 +4078,9 @@
       // Informational tips (Blue)
       if (med.timing) infos.push(`توقيت الاستخدام: ${med.timing}`);
       if (!med.doseVerified && profile.ageYears < 14) infos.push('بيانات الجرعة للأطفال تحتاج مراجعة/تأكيد صيدلاني.');
+      if (isAntibioticMed(med)) {
+        infos.push('ترشيد المضادات الحيوية: لا يُصرف بدون وصفة وتقييم طبي؛ وعند وصفه يجب إكمال كامل مدة الكورس كما حدّدها الطبيب وعدم إيقافه عند التحسّن المبكر.');
+      }
 
       return { blocked, cautions, infos, isSafe: blocked.length === 0, flags };
     }
@@ -4188,6 +4199,581 @@
     }
 
     // =========================================================================
+    // 12B. CLINICAL TRIAGE (WWHAM / SCHOLAR-MAC), RED FLAGS, CENTOR/FEVERPAIN & STEWARDSHIP
+    // =========================================================================
+    const VIRAL_FIRST_CONDITIONS = new Set([
+      'common_cold', 'influenza', 'sore_throat', 'dry_cough', 'wet_cough', 'sinusitis', 'diarrhea'
+    ]);
+
+    const ANTIBIOTIC_INGREDIENT_KEYS = [
+      'amoxicillin', 'clavulanic_acid', 'phenoxymethylpenicillin', 'ampicillin', 'cloxacillin',
+      'cefixime', 'cefalexin', 'cefuroxime', 'ceftriaxone', 'cefpodoxime',
+      'clarithromycin', 'azithromycin', 'erythromycin', 'macrolide', 'penicillin',
+      'ciprofloxacin', 'levofloxacin', 'moxifloxacin', 'ofloxacin',
+      'doxycycline', 'tetracycline', 'minocycline',
+      'nitrofurantoin', 'metronidazole', 'tinidazole', 'nifuroxazide',
+      'sulfamethoxazole', 'trimethoprim', 'sulfa',
+      'clindamycin', 'gentamicin', 'tobramycin', 'neomycin', 'polymyxin_b',
+      'fusidic_acid', 'silver_sulfadiazine', 'mupirocin'
+    ];
+
+    function isAntibioticMed(med) {
+      if (!med) return false;
+      const ings = med.ingredients || inferIngredients(med);
+      if (ings.some(i => ANTIBIOTIC_INGREDIENT_KEYS.includes(i))) return true;
+      const contras = med.contras || [];
+      if (contras.some(c => ['allergy_penicillin', 'allergy_macrolide', 'allergy_sulfa', 'topical_antibiotic_warn'].includes(c))) return true;
+      const blob = normalizeAr([med.tradeName, med.genericName, ...(med.aliases || [])].join(' '));
+      return /\b(amoclan|clavodar|clavimox|klavunat|klamoks|rivamox|neomox|orapen|ronakampiclox|cefixime|ceporex|claridar|klacid|zithrokan|zomax|alfaproxine|cipron|tavacin|tavaciron|doxycycline|uvamin|flagyl|negazole|antinal|antibiotic)\b|مضاد حيوي|اموكسيسيلين|اوغمنتين|ازيثروميسين|كلاريثروميسين|سيبروفلوكساسين|ليفوفلوكساسين|سيفوروكسيم|ميترونيدازول/.test(blob);
+    }
+
+    function isIvyLeafMed(med) {
+      if (!med) return false;
+      const ings = med.ingredients || inferIngredients(med);
+      if (ings.includes('ivy_leaf')) return true;
+      const blob = normalizeAr([med.tradeName, med.genericName, ...(med.aliases || [])].join(' '));
+      return /\b(prospan|hedelix|lablab|hedera|bronchicum)\b|لبلاب|بروسبان|هيديلكس/.test(blob);
+    }
+
+    function isLoperamideMed(med) {
+      if (!med) return false;
+      const ings = med.ingredients || inferIngredients(med);
+      if (ings.includes('loperamide')) return true;
+      const blob = normalizeAr([med.tradeName, med.genericName, ...(med.aliases || [])].join(' '));
+      return /\b(loperamide|imodium)\b|لوبيراميد|ايموديوم/.test(blob);
+    }
+
+    function getEffectiveCoughMode(selectedArr) {
+      const ans = state.triage.answers.cough_type;
+      if (ans === 'dry' || ans === 'wet' || ans === 'mixed') return ans;
+      const hasDry = selectedArr.includes('dry_cough');
+      const hasWet = selectedArr.includes('wet_cough');
+      if (hasDry && !hasWet) return 'dry';
+      if (hasWet && !hasDry) return 'wet';
+      if (hasDry && hasWet) return 'mixed';
+      return null;
+    }
+
+    const CLINICAL_TRIAGE_PROTOCOLS = [
+      {
+        id: 'cough',
+        title: 'فرز السعال (فصل صارم للنوع + ACEi)',
+        triggers: ['dry_cough', 'wet_cough', 'mild_wheeze'],
+        questions: [
+          {
+            id: 'cough_type',
+            label: 'نوع السعال (إلزامي قبل الاختيار):',
+            options: [
+              { value: 'dry', label: 'كحة جافة صرفة' },
+              { value: 'wet', label: 'كحة ببلغم' },
+              { value: 'mixed', label: 'متغيرة / غير واضحة' }
+            ]
+          },
+          {
+            id: 'cough_duration',
+            label: 'مدة السعال:',
+            options: [
+              { value: '<7d', label: 'أقل من أسبوع' },
+              { value: '1-3w', label: '1 – 3 أسابيع' },
+              { value: '>3w', label: 'أكثر من 3 أسابيع (مزمنة — إحالة)', tone: 'warn' }
+            ]
+          },
+          {
+            id: 'cough_wheeze',
+            label: 'صفير بالصدر / ربو / ضيق تنفس؟',
+            options: [
+              { value: 'no', label: 'لا يوجد' },
+              { value: 'mild_wheeze', label: 'صفير خفيف أو ربو معروف', tone: 'warn' },
+              { value: 'severe_dyspnea', label: 'ضيق نفس / صفير شديد / ازرقاق (خطر)', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'cough_acei',
+            label: 'هل يتناول المريض دواء ضغط من عائلة ACEi (مثل كابتوبريل / ليسينوبريل / إينالابريل / راميبريل)؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — يتناول ACEi', tone: 'warn' }
+            ]
+          },
+          {
+            id: 'cough_redflag',
+            label: 'دم مع البلغم أو ألم بالصدر؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — إحالة فورية', tone: 'danger' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'sore_throat',
+        title: 'فرز التهاب الحلق واللوز (Centor / FeverPAIN)',
+        triggers: ['sore_throat'],
+        questions: [
+          {
+            id: 'throat_redflag',
+            label: 'صعوبة بلع اللعاب / سيلان لعاب / تيبّس رقبة / صعوبة فتح الفم؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — طوارئ فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'throat_duration',
+            label: 'مدة ألم الحلق:',
+            options: [
+              { value: '<=3d', label: '≤ 3 أيام (بداية سريعة)' },
+              { value: '4-7d', label: '4 – 7 أيام' },
+              { value: '>7d', label: 'أكثر من أسبوع', tone: 'warn' }
+            ]
+          },
+          {
+            id: 'throat_exudate',
+            label: 'صديد أو إفرازات بيضاء على اللوزتين؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — صديد/إفرازات', tone: 'warn' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'diarrhea',
+        title: 'فرز الإسهال (تقييم الجفاف أولاً)',
+        triggers: ['diarrhea', 'dehydration_signs'],
+        questions: [
+          {
+            id: 'diarrhea_dehyd',
+            label: 'درجة الجفاف الحالية (قيّمها قبل خطة ORS + Zinc):',
+            options: [
+              { value: 'none', label: 'بلا جفاف (بول طبيعي ونشاط جيد)' },
+              { value: 'mild_mod', label: 'جفاف خفيف-متوسط (عطش/جفاف فم)', tone: 'warn' },
+              { value: 'severe', label: 'جفاف شديد (خمول/غور عينين/بلا بول — طوارئ)', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'diarrhea_blood',
+            label: 'دم أو مخاط في البراز أو براز أسود؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — إحالة فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'diarrhea_fever_vomit',
+            label: 'حرارة عالية (>38.5°C) أو قيء مستمر يمنع الشرب؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — إحالة فورية', tone: 'danger' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'fever',
+        title: 'فرز الحرارة والحمى',
+        triggers: ['fever_mild'],
+        questions: [
+          {
+            id: 'fever_deterioration',
+            label: 'حرارة عالية مستمرة مع تدهور عام أو خمول شديد؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — إحالة فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'fever_meningitis',
+            label: 'تيبّس رقبة أو طفح لا يزول بالضغط أو ضيق تنفس؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — طوارئ فورية', tone: 'danger' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'toothache',
+        title: 'فرز ألم الأسنان أو الضرس',
+        triggers: ['toothache'],
+        questions: [
+          {
+            id: 'tooth_swelling',
+            label: 'تورم بالوجه/الخد أو صعوبة بلع أو فتح الفم؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — طوارئ/طبيب فوراً', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'tooth_abscess_hint',
+            label: 'حرارة أو ألم نابض مستمر مع طعم سيئ/صديد؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — إحالة قريبة لطبيب الأسنان', tone: 'warn' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'headache',
+        title: 'فرز الصداع',
+        triggers: ['headache', 'throbbing_headache', 'light_sensitivity'],
+        questions: [
+          {
+            id: 'head_redflag',
+            label: 'صداع مفاجئ شديد مع تيبّس رقبة أو اضطراب رؤية/وعي؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — طوارئ فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'head_trauma',
+            label: 'إصابة حديثة بالرأس أو تنميل/ضعف بالوجه أو الأطراف؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — طوارئ فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'head_overuse',
+            label: 'استخدام متكرر للمسكنات (>10–15 يوماً/شهرياً)؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — احتمال صداع ارتدادي', tone: 'warn' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'abdominal',
+        title: 'فرز تقلصات البطن والقولون',
+        triggers: ['stomach_cramp', 'bloating', 'nausea', 'vomiting_mild'],
+        questions: [
+          {
+            id: 'abd_severe',
+            label: 'ألم بطن حاد ومتصل / أسفل اليمين أو تصلّب البطن؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — طوارئ فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'abd_blood',
+            label: 'دم في القيء أو براز أسود قاتم / دموي؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — طوارئ فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'abd_pregnancy_check',
+            label: 'احتمال حمل غير مشخص مع ألم أسفل البطن؟',
+            options: [
+              { value: 'no', label: 'لا / غير منطبق' },
+              { value: 'yes', label: 'نعم — تحويل للطبيب', tone: 'warn' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'uti',
+        title: 'فرز أعراض المسالك البولية',
+        triggers: ['dysuria'],
+        questions: [
+          {
+            id: 'uti_kidney',
+            label: 'حرارة أو ألم خاصرة/ظهر أو قيء (اشتباه التهاب كلى)؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — إحالة فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'uti_blood',
+            label: 'دم واضح في البول؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — إحالة فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'uti_highrisk',
+            label: 'حمل أو سكري أو مريض ذكر أو تكرار الأعراض؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — يتطلب تحليل بول ومراجعة طبيب', tone: 'warn' }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'skin_wound',
+        title: 'فرز الجروح والحروق والجلدية',
+        triggers: ['minor_burn', 'minor_cut', 'rash', 'itching', 'insect_bite'],
+        questions: [
+          {
+            id: 'skin_deep_abscess',
+            label: 'جرح عميق / نزيف لا يتوقف / خراج أو احمرار منتشر (التهاب نسيج خلوي)؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — إحالة فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'skin_severe_burn',
+            label: 'حرق كبير/عميق/بالوجه أو اليدين/فقاعات واسعة أو تورم شفتين ووجه؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — طوارئ فورية', tone: 'danger' }
+            ]
+          },
+          {
+            id: 'skin_tetanus',
+            label: 'جرح متسخ/مصدأ أو عضة حيوان (تقييم التيتانوس)؟',
+            options: [
+              { value: 'no', label: 'لا' },
+              { value: 'yes', label: 'نعم — تحويل للطبيب', tone: 'warn' }
+            ]
+          }
+        ]
+      }
+    ];
+
+    function getActiveTriageProtocols(selectedSet = state.selectedSymptoms) {
+      return CLINICAL_TRIAGE_PROTOCOLS.filter(p => p.triggers.some(sid => selectedSet.has(sid)));
+    }
+
+    function resetTriageState() {
+      state.triage = {
+        answers: {},
+        centor: { noCough: null, lymph: false, fever38: false, exudate: false },
+        feverPain: { fever24: false, purulence: false, rapidAttend: null, severeInflam: false, noCoughCoryza: null }
+      };
+    }
+
+    function getEffectiveSoreThroatScores(profile, selectedSet = state.selectedSymptoms) {
+      const hasCough = selectedSet.has('dry_cough') || selectedSet.has('wet_cough');
+      const hasCoryza = selectedSet.has('runny_nose') || selectedSet.has('sneezing') || selectedSet.has('nasal_congestion');
+      const c = state.triage.centor;
+      const fp = state.triage.feverPain;
+
+      const noCough = c.noCough !== null ? Boolean(c.noCough) : !hasCough;
+      const noCoughCoryza = fp.noCoughCoryza !== null ? Boolean(fp.noCoughCoryza) : (!hasCough && !hasCoryza);
+      const rapidAttend = fp.rapidAttend !== null ? Boolean(fp.rapidAttend) : (state.triage.answers.throat_duration === '<=3d' || profile.duration === 'today' || profile.duration === '1-3d');
+
+      const ageY = Number(profile.ageYears ?? 28);
+      let agePts = 0;
+      let ageNote = '15–44 سنة (0)';
+      if (ageY < 3) { agePts = 0; ageNote = '< 3 سنوات (تقييم طبي مباشر)'; }
+      else if (ageY < 15) { agePts = 1; ageNote = '3–14 سنة (+1)'; }
+      else if (ageY >= 45) { agePts = -1; ageNote = '≥ 45 سنة (-1)'; }
+
+      const centorScore = (noCough ? 1 : 0) + (c.lymph ? 1 : 0) + (c.fever38 ? 1 : 0) + (c.exudate ? 1 : 0) + agePts;
+      let centorInterp = 'فيروسي غالباً — علاج داعم للأعراض دون مضاد حيوي.';
+      let centorTone = 'tone-success';
+      if (centorScore >= 4) { centorInterp = 'احتمال بكتيري مرتفع نسبياً — تحويل للطبيب للتقييم لاحتمال وصف مضاد حيوي.'; centorTone = 'tone-error'; }
+      else if (centorScore >= 2) { centorInterp = 'احتمال متوسط — يُنصح بتقييم طبي / مسحة قبل أي مضاد حيوي.'; centorTone = 'tone-warning'; }
+
+      const fpScore = (fp.fever24 ? 1 : 0) + (fp.purulence ? 1 : 0) + (rapidAttend ? 1 : 0) + (fp.severeInflam ? 1 : 0) + (noCoughCoryza ? 1 : 0);
+      let fpInterp = 'احتمال بكتيري منخفض جداً — فيروسي غالباً (لا حاجة لمضاد حيوي).';
+      let fpTone = 'tone-success';
+      if (fpScore >= 4) { fpInterp = 'احتمال بكتيري أعلى — تحويل للطبيب للتقييم لاحتمال وصف مضاد حيوي.'; fpTone = 'tone-error'; }
+      else if (fpScore >= 2) { fpInterp = 'احتمال متوسط — مراجعة طبية أو متابعة (لا يُصرف مضاد دون وصفة).'; fpTone = 'tone-warning'; }
+
+      return {
+        centor: { score: centorScore, agePts, ageNote, noCough, lymph: Boolean(c.lymph), fever38: Boolean(c.fever38), exudate: Boolean(c.exudate), interp: centorInterp, tone: centorTone },
+        feverPain: { score: fpScore, fever24: Boolean(fp.fever24), purulence: Boolean(fp.purulence), rapidAttend, severeInflam: Boolean(fp.severeInflam), noCoughCoryza, interp: fpInterp, tone: fpTone }
+      };
+    }
+
+    function collectClinicalRedFlags(profile, selectedArr = Array.from(state.selectedSymptoms)) {
+      const redFlags = selectedArr.map(id => SYMPTOMS.find(s => s.id === id)).filter(s => s && s.redflag);
+      const ans = state.triage.answers || {};
+      const addRF = (id, label) => {
+        if (!redFlags.some(r => r.id === id)) redFlags.push({ id, label });
+      };
+
+      // Age / profile-based hard stops (existing rules preserved & reinforced)
+      if (profile.ageMonths < 3 && selectedArr.includes('fever_mild')) {
+        addRF('rf_lt3m_fever', 'حرارة لدى رضيع أقل من 3 شهور (≥38°C) — حالة طوارئ فورية');
+      } else if (profile.ageGroup === 'infant' && selectedArr.includes('fever_mild')) {
+        addRF('rf_inf_fever', 'ارتفاع حرارة لدى رضيع أقل من سنتين — يستلزم تقييم طبيب فوراً');
+      }
+      if (selectedArr.includes('diarrhea') && selectedArr.includes('dehydration_signs') && (profile.ageGroup === 'infant' || profile.ageGroup === 'elderly')) {
+        addRF('rf_dehyd_hr', 'إسهال مع علامات جفاف لدى فئة عالية الخطورة');
+      }
+      if (profile.pregnant && (selectedArr.includes('rf_pregnancy_danger') || (profile.severity === 'severe' && (selectedArr.includes('headache') || selectedArr.includes('stomach_cramp'))))) {
+        addRF('rf_preg_combo', 'صداع شديد أو ألم بطن حاد أثناء الحمل (يستلزم طوارئ فوراً)');
+      }
+
+      // Quick triage Hard-Stop Red Flags
+      if (ans.cough_wheeze === 'severe_dyspnea') addRF('tf_dyspnea', 'ضيق تنفس شديد / صفير حاد أو ازرقاق');
+      if (ans.cough_redflag === 'yes') addRF('tf_cough_blood_chest', 'دم مع البلغم أو ألم بالصدر مع السعال');
+      if (ans.throat_redflag === 'yes') addRF('tf_throat_airway', 'صعوبة بلع اللعاب / تيبّس رقبة / صعوبة فتح الفم مع التهاب الحلق');
+      if (ans.diarrhea_dehyd === 'severe') {
+        addRF('tf_diarrhea_severe_dehyd', profile.ageYears < 12 ? 'علامات جفاف شديد لدى طفل مع إسهال — إحالة طوارئ فورية' : 'علامات جفاف شديد مع إسهال — إحالة طوارئ فورية');
+      }
+      if (ans.diarrhea_blood === 'yes') addRF('tf_diarrhea_blood', 'دم أو مخاط في البراز أو براز أسود');
+      if (ans.diarrhea_fever_vomit === 'yes') addRF('tf_diarrhea_fever_vomit', 'إسهال مع حرارة عالية (>38.5°C) أو قيء مستمر يمنع السوائل');
+      if (ans.fever_deterioration === 'yes') addRF('tf_fever_deterioration', 'حرارة عالية مستمرة مع تدهور عام أو خمول شديد');
+      if (ans.fever_meningitis === 'yes') addRF('tf_fever_meningitis', 'حرارة مع تيبّس رقبة أو طفح لا يزول بالضغط أو ضيق تنفس');
+      if (ans.tooth_swelling === 'yes') addRF('tf_tooth_swelling', 'ألم أسنان مع تورم الوجه/الخد أو صعوبة بلع/فتح الفم');
+      if (ans.head_redflag === 'yes') addRF('tf_head_redflag', 'صداع شديد مفاجئ مع تيبّس رقبة أو اضطراب رؤية/وعي');
+      if (ans.head_trauma === 'yes') addRF('tf_head_trauma', 'صداع بعد إصابة رأس أو مع ضعف/تنميل عصبي');
+      if (ans.abd_severe === 'yes') addRF('tf_abd_severe', 'ألم بطن حاد ومتصل/أسفل يمين أو تصلّب البطن');
+      if (ans.abd_blood === 'yes') addRF('tf_abd_blood', 'دم في القيء أو براز أسود قاتم/دموي');
+      if (ans.uti_kidney === 'yes') addRF('tf_uti_kidney', 'أعراض بولية مع حرارة أو ألم خاصرة/قيء (اشتباه التهاب كلى)');
+      if (ans.uti_blood === 'yes') addRF('tf_uti_blood', 'دم واضح في البول');
+      if (ans.skin_deep_abscess === 'yes') addRF('tf_skin_deep_abscess', 'جرح عميق / نزيف مستمر / خراج أو التهاب نسيج خلوي');
+      if (ans.skin_severe_burn === 'yes') addRF('tf_skin_severe_burn', 'حرق عميق/واسع/بالوجه أو اليدين أو تورم شفتين ووجه');
+
+      return redFlags;
+    }
+
+    function renderTriageCard() {
+      const card = $('clinicalTriageCard');
+      if (!card) return;
+      const protocols = getActiveTriageProtocols();
+      if (!protocols.length) {
+        card.classList.add('hidden');
+        card.innerHTML = '';
+        return;
+      }
+      card.classList.remove('hidden');
+      const profile = getPatientProfile();
+      const ans = state.triage.answers;
+      const showThroatScores = state.selectedSymptoms.has('sore_throat');
+      const scores = showThroatScores ? getEffectiveSoreThroatScores(profile) : null;
+
+      let html = `
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <h2 class="text-base font-bold">١ب. أسئلة الفرز السريع (WWHAM / SCHOLAR-MAC)</h2>
+            <p class="text-xs text-[var(--muted-foreground)]">أزرار لمس سريعة حسب الشكوى لاستبعاد علامات الخطر قبل عرض أي دواء</p>
+          </div>
+          <span class="text-xs px-2 py-0.5 rounded-full tone-warning font-semibold">فرز سريري إلزامي</span>
+        </div>
+      `;
+
+      protocols.forEach(p => {
+        html += `<div class="surface-inset p-3 space-y-2.5">
+          <div class="text-xs font-bold">${escapeHtml(p.title)}</div>`;
+        p.questions.forEach(q => {
+          html += `<div class="space-y-1">
+            <div class="text-xs text-[var(--muted-foreground)] font-semibold">${escapeHtml(q.label)}</div>
+            <div class="flex flex-wrap gap-1.5">
+              ${q.options.map(opt => {
+                const active = ans[q.id] === opt.value;
+                const cls = opt.tone === 'danger' ? 'redflag' : '';
+                const extraStyle = active && opt.tone === 'warn' ? 'border-color: var(--warning); background: var(--warning-soft); color: var(--warning);' : '';
+                return `<button type="button" class="chip-btn text-xs ${cls} ${active ? 'active' : ''}" style="${extraStyle}" data-tq="${escapeHtml(q.id)}" data-tv="${escapeHtml(opt.value)}">${active ? '✓ ' : ''}${escapeHtml(opt.label)}</button>`;
+              }).join('')}
+            </div>
+          </div>`;
+        });
+
+        // Interactive Centor & FeverPAIN Mini-Calculators inside sore_throat protocol
+        if (p.id === 'sore_throat' && scores) {
+          html += `
+            <div class="pt-2 border-t border-[var(--border)] grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div class="surface-soft p-2.5 space-y-1.5">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-xs font-bold">Modified Centor (McIsaac)</span>
+                  <span class="${scores.centor.tone} px-2 py-0.5 rounded-full text-xs font-bold tabular-nums">${scores.centor.score} / 5</span>
+                </div>
+                <div class="flex flex-wrap gap-1">
+                  <button type="button" class="chip-btn text-xs ${scores.centor.noCough ? 'active' : ''}" data-centor="noCough">غياب السعال (+1)</button>
+                  <button type="button" class="chip-btn text-xs ${scores.centor.lymph ? 'active' : ''}" data-centor="lymph">تورم/ألم العقد اللمفاوية (+1)</button>
+                  <button type="button" class="chip-btn text-xs ${scores.centor.fever38 ? 'active' : ''}" data-centor="fever38">حرارة &gt;38°C (+1)</button>
+                  <button type="button" class="chip-btn text-xs ${scores.centor.exudate ? 'active' : ''}" data-centor="exudate">إفرازات/تضخم اللوز (+1)</button>
+                </div>
+                <div class="text-xs text-[var(--muted-foreground)]">العمر تلقائياً: <strong>${escapeHtml(scores.centor.ageNote)}</strong></div>
+                <div class="${scores.centor.tone} rounded-lg px-2 py-1 text-xs font-semibold">${escapeHtml(scores.centor.interp)}</div>
+              </div>
+              <div class="surface-soft p-2.5 space-y-1.5">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-xs font-bold">FeverPAIN</span>
+                  <span class="${scores.feverPain.tone} px-2 py-0.5 rounded-full text-xs font-bold tabular-nums">${scores.feverPain.score} / 5</span>
+                </div>
+                <div class="flex flex-wrap gap-1">
+                  <button type="button" class="chip-btn text-xs ${scores.feverPain.fever24 ? 'active' : ''}" data-fp="fever24">F: حرارة آخر 24 ساعة (+1)</button>
+                  <button type="button" class="chip-btn text-xs ${scores.feverPain.purulence ? 'active' : ''}" data-fp="purulence">P: صديد على اللوز (+1)</button>
+                  <button type="button" class="chip-btn text-xs ${scores.feverPain.rapidAttend ? 'active' : ''}" data-fp="rapidAttend">A: حضور سريع ≤3 أيام (+1)</button>
+                  <button type="button" class="chip-btn text-xs ${scores.feverPain.severeInflam ? 'active' : ''}" data-fp="severeInflam">I: التهاب شديد (+1)</button>
+                  <button type="button" class="chip-btn text-xs ${scores.feverPain.noCoughCoryza ? 'active' : ''}" data-fp="noCoughCoryza">N: غياب الكحة/الرشح (+1)</button>
+                </div>
+                <div class="${scores.feverPain.tone} rounded-lg px-2 py-1 text-xs font-semibold">${escapeHtml(scores.feverPain.interp)}</div>
+              </div>
+            </div>
+          `;
+        }
+
+        html += `</div>`;
+      });
+
+      card.innerHTML = html;
+
+      card.querySelectorAll('[data-tq]').forEach(btn => {
+        btn.onclick = () => {
+          const qid = btn.dataset.tq;
+          const val = btn.dataset.tv;
+          if (state.triage.answers[qid] === val) delete state.triage.answers[qid];
+          else state.triage.answers[qid] = val;
+
+          // Convenient syncs with symptoms & sore-throat scores
+          if (qid === 'cough_type') {
+            if (val === 'dry' && state.triage.answers.cough_type === 'dry') {
+              state.selectedSymptoms.add('dry_cough'); state.selectedSymptoms.delete('wet_cough');
+            } else if (val === 'wet' && state.triage.answers.cough_type === 'wet') {
+              state.selectedSymptoms.add('wet_cough'); state.selectedSymptoms.delete('dry_cough');
+            }
+            renderSelectedSymptoms(); renderSymptomChips();
+          }
+          if (qid === 'throat_exudate') {
+            const isYes = state.triage.answers.throat_exudate === 'yes';
+            state.triage.centor.exudate = isYes;
+            state.triage.feverPain.purulence = isYes;
+          }
+          if (qid === 'throat_duration') {
+            state.triage.feverPain.rapidAttend = state.triage.answers.throat_duration === '<=3d';
+          }
+          renderTriageCard();
+          runDiagnosis();
+        };
+      });
+
+      card.querySelectorAll('[data-centor]').forEach(btn => {
+        btn.onclick = () => {
+          const key = btn.dataset.centor;
+          const curr = getEffectiveSoreThroatScores(getPatientProfile()).centor[key];
+          state.triage.centor[key] = !curr;
+          if (key === 'exudate') {
+            state.triage.feverPain.purulence = !curr;
+            state.triage.answers.throat_exudate = !curr ? 'yes' : 'no';
+          }
+          renderTriageCard();
+          if (state.lastAssessment && state.selectedSymptoms.size > 0) runDiagnosis();
+        };
+      });
+
+      card.querySelectorAll('[data-fp]').forEach(btn => {
+        btn.onclick = () => {
+          const key = btn.dataset.fp;
+          const curr = getEffectiveSoreThroatScores(getPatientProfile()).feverPain[key];
+          state.triage.feverPain[key] = !curr;
+          if (key === 'purulence') {
+            state.triage.centor.exudate = !curr;
+            state.triage.answers.throat_exudate = !curr ? 'yes' : 'no';
+          }
+          renderTriageCard();
+          if (state.lastAssessment && state.selectedSymptoms.size > 0) runDiagnosis();
+        };
+      });
+    }
+
+    // =========================================================================
     // 13. DIAGNOSE & DIRECT DISPENSE WORKSPACES
     // =========================================================================
     function getMatchTier(ratio) {
@@ -4205,6 +4791,7 @@
     function runDiagnosis() {
       const freeText = $('symptomFreeText').value.trim();
       if (freeText && freeText !== state.lastParsedText) parseFreeTextSymptoms(freeText, true);
+      renderTriageCard();
       if (state.selectedSymptoms.size === 0) {
         showToast('يرجى إدخال أو اختيار عرض واحد على الأقل للتشخيص.', 'warning');
         return;
@@ -4212,16 +4799,14 @@
 
       const profile = getPatientProfile();
       const selected = Array.from(state.selectedSymptoms);
-      const redFlags = selected.map(id => SYMPTOMS.find(s => s.id === id)).filter(s => s && s.redflag);
-
-      if (profile.ageMonths < 3 && selected.includes('fever_mild')) redFlags.push({ id: 'rf_lt3m_fever', label: 'حرارة لدى رضيع أقل من 3 شهور (≥38°C) — حالة طوارئ فورية' });
-      else if (profile.ageGroup === 'infant' && selected.includes('fever_mild')) redFlags.push({ id: 'rf_inf_fever', label: 'ارتفاع حرارة لدى رضيع أقل من سنتين — يستلزم تقييم طبيب فوراً' });
-      if (selected.includes('diarrhea') && selected.includes('dehydration_signs') && (profile.ageGroup === 'infant' || profile.ageGroup === 'elderly')) redFlags.push({ id: 'rf_dehyd_hr', label: 'إسهال مع علامات جفاف لدى فئة عالية الخطورة' });
-      if (profile.pregnant && (selected.includes('rf_pregnancy_danger') || (profile.severity === 'severe' && (selected.includes('headache') || selected.includes('stomach_cramp'))))) redFlags.push({ id: 'rf_preg_combo', label: 'صداع شديد أو ألم بطن حاد أثناء الحمل (يستلزم طوارئ فوراً)' });
+      const redFlags = collectClinicalRedFlags(profile, selected);
+      const ans = state.triage.answers || {};
+      const coughMode = getEffectiveCoughMode(selected);
+      const throatScores = selected.includes('sore_throat') ? getEffectiveSoreThroatScores(profile, state.selectedSymptoms) : null;
 
       if (redFlags.length > 0) {
         state.emergencyLoggedId = null;
-        state.lastAssessment = { redFlags, profile, selectedSymptoms: selected, matches: [] };
+        state.lastAssessment = { redFlags, profile, selectedSymptoms: selected, matches: [], coughMode, throatScores };
         renderRedFlagResult(redFlags, profile);
         renderBasket();
         return;
@@ -4242,26 +4827,126 @@
 
       const conditionDrugGroups = relevant.map(m => {
         const cond = m.cond;
-        const recommendations = [], blockedItems = [], outOfStockItems = [];
+        const recommendations = [], blockedItems = [], outOfStockItems = [], stewardshipBlocked = [];
+        const isViralFirst = VIRAL_FIRST_CONDITIONS.has(cond.id);
+        const pureDryCough = cond.id === 'dry_cough' && coughMode === 'dry';
+        const pureWetCough = cond.id === 'wet_cough' && coughMode === 'wet';
+
         state.inventory.filter(med => medTreatsCondition(med, cond)).forEach(med => {
+          const ings = med.ingredients || inferIngredients(med);
           const safety = evaluateDrugSafety(med, profile);
           const validStock = getValidStock(med);
+
+          // Antimicrobial stewardship gate: NEVER suggest antibiotics first-line in likely viral conditions
+          if (isViralFirst && isAntibioticMed(med)) {
+            stewardshipBlocked.push({
+              med,
+              reason: 'ترشيد المضادات الحيوية: الحالة غالباً فيروسية — لا يُقترح مضاد حيوي كخيار أول دون تقييم ووصفة طبيب. عند وصف مضاد يجب إكمال كامل مدة الكورس.'
+            });
+            return;
+          }
+
+          // Strict Pediatric Diarrhea rule: NEVER suggest Loperamide for children (<12y)
+          if (cond.id === 'diarrhea' && profile.ageYears < 12 && isLoperamideMed(med)) {
+            blockedItems.push({
+              med,
+              safety: {
+                ...safety,
+                isSafe: false,
+                blocked: [...safety.blocked, 'ممنوع تماماً للأطفال دون 12 سنة (خطر شلل الأمعاء والمضاعفات الخطيرة) — الأولوية لمحلول الجفاف ORS والزنك']
+              },
+              validStock
+            });
+            return;
+          }
+
+          // Strict Cough separation rules
+          if (pureWetCough && (ings.includes('dextromethorphan') || medHasIngredientGroup(med, 'cough_suppressant'))) {
+            blockedItems.push({
+              med,
+              safety: {
+                ...safety,
+                isSafe: false,
+                blocked: [...safety.blocked, 'ممنوع في الكحة ببلغم — مثبط السعال يحبس البلغم داخل الصدر']
+              },
+              validStock
+            });
+            return;
+          }
+          if (pureDryCough && medHasIngredientGroup(med, 'mucolytic')) {
+            blockedItems.push({
+              med,
+              safety: {
+                ...safety,
+                isSafe: false,
+                blocked: [...safety.blocked, 'مذيب/طارد بلغم — غير مناسب للكحة الجافة الصرفة']
+              },
+              validStock
+            });
+            return;
+          }
+
           if (!safety.isSafe) blockedItems.push({ med, safety, validStock });
           else if (validStock <= 0) outOfStockItems.push({ med, safety, expOnly: getExpiredStock(med) > 0 });
           else {
-            const ings = med.ingredients || inferIngredients(med);
             let rank = (cond.suggestedIngredients || []).findIndex(si => ings.includes(si));
             if (rank < 0) rank = 50;
-            if (cond.id === 'diarrhea' && (ings.includes('ors') || (profile.ageYears < 12 && ings.includes('zinc')))) rank = -10;
-            recommendations.push({ med, safety, validStock, rank });
+            let tierTag = 'first_line';
+            let tierNote = '';
+
+            if (cond.id === 'diarrhea' && (ings.includes('ors') || (profile.ageYears < 12 && ings.includes('zinc')))) {
+              rank = -10;
+            }
+            if (pureDryCough) {
+              if (ings.includes('dextromethorphan')) {
+                rank = 0; tierTag = 'first_line';
+                tierNote = 'خيار أول موثّق لتهدئة السعال الجاف الصرف (بعد التحقق من العمر وعدم وجود ربو/بلغم).';
+              } else if (ings.includes('benzydamine')) {
+                rank = 1; tierTag = 'first_line';
+                tierNote = 'ملطّف موضعي للحلق وتهيج السعال الجاف.';
+              } else if (isIvyLeafMed(med)) {
+                rank = 90; tierTag = 'supportive_ivy';
+                tierNote = 'خيار مساند/لطيف (مستخلص أوراق اللبلاب Hedera helix — ليس الخيار الأول في الكحة الجافة الصرفة؛ يُفضّل مهدئ سعال موثّق أو ملطف حلق أولاً).';
+              }
+            } else if (pureWetCough) {
+              if (medHasIngredientGroup(med, 'mucolytic')) rank = Math.min(rank, 2);
+              else if (isIvyLeafMed(med)) { rank = 4; tierNote = 'مستخلص اللبلاب (Hedera helix) — داعم لإذابة البلغم وتوسيع لطيف للشعب.'; }
+            }
+
+            recommendations.push({ med, safety, validStock, rank, tierTag, tierNote });
           }
         });
+
         recommendations.sort((a, b) => a.rank - b.rank || b.validStock - a.validStock);
         const missingIngredients = (cond.suggestedIngredients || []).filter(ing => !recommendations.some(r => (r.med.ingredients || []).includes(ing)));
-        return { match: m, recommendations, blockedItems, outOfStockItems, missingIngredients };
+        return { match: m, recommendations, blockedItems, outOfStockItems, stewardshipBlocked, missingIngredients, isViralFirst };
       });
 
-      state.lastAssessment = { redFlags: [], profile, selectedSymptoms: selected, matches, conditionDrugGroups };
+      const triageNotes = [];
+      if (coughMode === 'dry' && ans.cough_acei === 'yes') {
+        triageNotes.push({ tone: 'tone-error', text: 'تنبيه ACEi: المريض يتناول دواء ضغط من عائلة ACEi وقد يكون هو سبب الكحة الجافة! يُنصح بتحويله للطبيب لمراجعة دواء الضغط وعدم الاكتفاء بمهدئ السعال.' });
+      }
+      if (ans.cough_duration === '>3w') {
+        triageNotes.push({ tone: 'tone-error', text: 'كحة مزمنة (>3 أسابيع): يُنصح بتحويل المريض للطبيب للتقييم واستبعاد الربو أو الارتجاع أو الأسباب الصدرية.' });
+      } else if (ans.cough_wheeze === 'mild_wheeze') {
+        triageNotes.push({ tone: 'tone-warning', text: 'صفير خفيف أو تاريخ ربو: حذر عند اختيار أدوية السعال؛ يُفضّل تقييم الطبيب إذا تكرر الصفير.' });
+      }
+      if (selected.includes('diarrhea')) {
+        if (ans.diarrhea_dehyd === 'mild_mod') {
+          triageNotes.push({ tone: 'tone-warning', text: 'تقييم الجفاف (خفيف إلى متوسط): ابدأ بخطة الإماهة الفموية المكثفة (ORS)' + (profile.ageYears < 12 ? ' + شراب الزنك للأطفال (10–14 يوماً)' : '') + '، وأعد التقييم أو حوّل للطبيب إذا ساءت الحالة.' });
+        } else if (ans.diarrhea_dehyd === 'none') {
+          triageNotes.push({ tone: 'tone-success', text: 'تقييم الجفاف (بلا جفاف حالياً): استمر بالسوائل ومحلول الجفاف (ORS) بعد كل مرة إسهال' + (profile.ageYears < 12 ? ' مع شراب الزنك للأطفال.' : '.') });
+        } else if (profile.ageYears < 12) {
+          triageNotes.push({ tone: 'tone-info', text: 'إسهال طفل: قيّم درجة الجفاف أولاً من بطاقة الفرز أعلاه (بلا / خفيف-متوسط / شديد → إحالة فورية) قبل صرف ORS + Zinc. يمنع Loperamide تماماً للأطفال.' });
+        }
+      }
+      if (ans.tooth_abscess_hint === 'yes') triageNotes.push({ tone: 'tone-warning', text: 'ألم أسنان نابض/احتمال خراج: التسكين مؤقت فقط — يُحال لطبيب الأسنان قريباً.' });
+      if (ans.head_overuse === 'yes') triageNotes.push({ tone: 'tone-warning', text: 'احتمال صداع ارتدادي بسبب فرط استخدام المسكنات — يُنصح بمراجعة الطبيب لخطة وقاية.' });
+      if (ans.abd_pregnancy_check === 'yes') triageNotes.push({ tone: 'tone-warning', text: 'احتمال حمل غير مشخص مع ألم أسفل البطن — يجب التحويل للطبيب قبل أي صرف.' });
+      if (ans.uti_highrisk === 'yes') triageNotes.push({ tone: 'tone-warning', text: 'حالة مسالك عالية الخطورة (حمل/سكري/ذكر/متكررة) — إحالة للطبيب لإجراء تحليل بول ووصف العلاج المناسب.' });
+      if (ans.skin_tetanus === 'yes') triageNotes.push({ tone: 'tone-warning', text: 'جرح متسخ أو عضة حيوان — حوّل للطبيب لتقييم لقاح التيتانوس.' });
+
+      state.lastAssessment = { redFlags: [], profile, selectedSymptoms: selected, matches, conditionDrugGroups, coughMode, throatScores, triageNotes };
       renderDiagnosisResult(state.lastAssessment);
       renderBasket();
     }
@@ -4274,7 +4959,7 @@
           </div>
           <div class="space-y-1">
             <h3 class="font-bold text-sm">جاهز لتقييم الحالة</h3>
-            <p class="text-xs text-[var(--muted-foreground)] max-w-xs mx-auto leading-relaxed">أدخل الأعراض وبيانات المريض ثم اضغط <strong>«تشخيص الحالة»</strong> لعرض الخيارات المتوفرة بتشغيلات FEFO الصالحة والبدائل.</p>
+            <p class="text-xs text-[var(--muted-foreground)] max-w-xs mx-auto leading-relaxed">أدخل الأعراض وأجب عن أسئلة الفرز السريع (WWHAM / SCHOLAR-MAC) ثم اضغط <strong>«تشخيص الحالة»</strong> لعرض الخيارات المتوفرة بتشغيلات FEFO الصالحة والبدائل.</p>
           </div>
           <div class="flex flex-wrap justify-center gap-1.5 pt-2">
             <button type="button" class="chip-btn text-xs" data-example="عندي صداع وحرارة وزكام وألم في الحلق">برد وحرارة</button>
@@ -4286,9 +4971,10 @@
       `;
       $('diagnosisResultsContainer').querySelectorAll('[data-example]').forEach(btn => {
         btn.onclick = () => {
-          state.selectedSymptoms.clear(); state.negatedSymptoms.clear();
+          state.selectedSymptoms.clear(); state.negatedSymptoms.clear(); resetTriageState();
           $('symptomFreeText').value = btn.dataset.example;
           parseFreeTextSymptoms(btn.dataset.example, true);
+          renderTriageCard();
           runDiagnosis();
         };
       });
@@ -4299,12 +4985,12 @@
       $('diagnosisResultsContainer').innerHTML = `
         <div class="space-y-4 fade-in">
           <div class="tone-error rounded-xl p-4 space-y-2.5">
-            <div class="font-bold text-base">⚠️ تنبيه طوارئ — إيقاف الصرف التلقائي</div>
-            <p class="text-xs leading-relaxed">توجد علامات خطر تستدعي تقييماً طبياً فورياً أو التوجه إلى قسم الطوارئ:</p>
+            <div class="font-bold text-base">🚨 إحالة فورية للطبيب / الطوارئ — تم حجب اقتراحات الأدوية (OTC)</div>
+            <p class="text-xs leading-relaxed">رُصدت علامات خطر حاسمة تستدعي تقييماً طبياً فورياً قبل أي صرف دوائي:</p>
             <ul class="text-xs font-semibold list-disc pr-5 space-y-1">${redFlags.map(r => `<li>${escapeHtml(r.label)}</li>`).join('')}</ul>
           </div>
           <div class="surface-inset p-3.5 text-xs space-y-2">
-            <p class="text-[var(--muted-foreground)]">وجّه المريض فوراً للطبيب/الطوارئ ويمكنك توثيق الإحالة مرة واحدة في السجل.</p>
+            <p class="text-[var(--muted-foreground)]">وجّه المريض فوراً للطبيب/الطوارئ. إذا تم اختيار علامة خطر بالخطأ يمكنك تعديل إجابات الفرز من بطاقة «أسئلة الفرز السريع».</p>
             <button id="logEmergencyBtn" type="button" ${logged ? 'disabled' : ''} class="btn-secondary text-xs px-3.5 py-2">${logged ? `تم تسجيل الإحالة (${escapeHtml(state.emergencyLoggedId)}) ✓` : 'حفظ كإحالة طوارئ في السجل'}</button>
           </div>
         </div>
@@ -4320,7 +5006,7 @@
 
     function renderDiagnosisResult(res) {
       const container = $('diagnosisResultsContainer');
-      const { matches, profile, conditionDrugGroups } = res;
+      const { matches, profile, conditionDrugGroups, throatScores, triageNotes = [] } = res;
       if (!matches.length) {
         container.innerHTML = `<div class="text-center py-6 space-y-2 text-xs"><h3 class="font-bold text-sm">لم تتضح حالة محددة</h3><p class="text-[var(--muted-foreground)]">اختر أعراضاً إضافية أو استخدم تبويب «صرف مباشر».</p></div>`;
         return;
@@ -4330,6 +5016,27 @@
 
       let html = `<div class="space-y-4 fade-in">`;
       if (urgent) html += `<div class="tone-error rounded-xl p-3 text-xs font-semibold">⚠️ تنبيه: الأعراض ${profile.severity === 'severe' ? 'شديدة' : ''}${profile.severity === 'severe' && profile.duration === '>7d' ? ' و' : ''}${profile.duration === '>7d' ? 'مستمرة لأكثر من أسبوع' : ''} — يُنصح بشدة بمراجعة الطبيب.</div>`;
+
+      if (triageNotes.length) {
+        html += `<div class="space-y-1.5">${triageNotes.map(n => `<div class="${n.tone} rounded-xl p-2.5 text-xs font-semibold">${escapeHtml(n.text)}</div>`).join('')}</div>`;
+      }
+
+      if (throatScores) {
+        html += `<div class="surface-inset p-3 space-y-2 text-xs">
+          <div class="font-bold">ملخص مقاييس التهاب الحلق واللوز:</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div class="${throatScores.centor.tone} rounded-lg p-2 space-y-0.5">
+              <div class="font-bold tabular-nums">Modified Centor: ${throatScores.centor.score} / 5</div>
+              <div>${escapeHtml(throatScores.centor.interp)}</div>
+            </div>
+            <div class="${throatScores.feverPain.tone} rounded-lg p-2 space-y-0.5">
+              <div class="font-bold tabular-nums">FeverPAIN: ${throatScores.feverPain.score} / 5</div>
+              <div>${escapeHtml(throatScores.feverPain.interp)}</div>
+            </div>
+          </div>
+          <div class="text-[var(--muted-foreground)]">يمكنك تعديل عناصر المقياس مباشرةً من بطاقة «أسئلة الفرز السريع» أعلاه.</div>
+        </div>`;
+      }
 
       html += `<div class="space-y-2"><div class="flex items-center justify-between"><h3 class="text-sm font-bold">مؤشر توافق الأعراض</h3><span class="text-xs tone-primary px-2 py-0.5 rounded-full font-semibold">فرز أولي</span></div>
         ${matches.map((m, idx) => `<div class="surface-inset p-3 space-y-1.5 ${idx === 0 ? '' : 'opacity-90'}">
@@ -4350,18 +5057,24 @@
             <span class="text-xs font-semibold tabular-nums ${grp.recommendations.length ? 'tone-success' : 'tone-warning'} px-2 py-0.5 rounded-full">${grp.recommendations.length} متاح</span>
           </div>`;
 
+        if (grp.isViralFirst) {
+          html += `<div class="tone-info rounded-xl px-2.5 py-2 text-xs">🛡️ <strong>ترشيد المضادات الحيوية:</strong> هذه الحالة غالباً فيروسية/محددة ذاتياً — لا تُقترح المضادات الحيوية كخيار أول. عند وصف الطبيب لمضاد حيوي يجب إكمال كامل مدة الكورس وعدم إيقافه مبكراً.</div>`;
+        }
+
         if (grp.recommendations.length) {
-          html += grp.recommendations.map(({ med, safety, validStock }) => {
+          html += grp.recommendations.map(({ med, safety, validStock, tierTag, tierNote }) => {
             const fefo = getSortedValidBatchesFEFO(med)[0];
             const inBasket = state.basket.find(b => b.medId === med.id);
             const reasonCtx = `مقترح لحالة «${cond.name}» بناءً على توافق الأعراض: ${grp.match.matchedLabels.join('، ')}.`;
             const expClass = safety.flags.hasSoon30 ? 'tone-orange' : safety.flags.hasSoon90 ? 'tone-warning' : 'tone-success';
+            const isSupportive = tierTag === 'supportive_ivy';
             return `
-              <div class="surface-soft p-3 space-y-2 text-xs">
+              <div class="surface-soft p-3 space-y-2 text-xs ${isSupportive ? 'opacity-95' : ''}">
                 <div class="flex items-start justify-between gap-2">
                   <div class="min-w-0">
                     <div class="font-bold text-sm flex flex-wrap items-center gap-1.5">
                       <span>${escapeHtml(med.tradeName)}</span>
+                      ${isSupportive ? '<span class="tone-warning px-1.5 py-0.5 rounded text-xs">خيار مساند/لطيف</span>' : ''}
                       ${med.rxType === 'rx' ? '<span class="tone-orange px-1.5 py-0.5 rounded text-xs">Rx</span>' : ''}
                       ${med.pediatricOnly ? '<span class="tone-primary px-1.5 py-0.5 rounded text-xs">أطفال</span>' : ''}
                       ${!med.doseVerified ? '<span class="tone-warning px-1.5 py-0.5 rounded text-xs">تحتاج مراجعة</span>' : ''}
@@ -4374,6 +5087,7 @@
                     ${fefo ? `<div class="text-[var(--muted-foreground)] tabular-nums">FEFO: ${escapeHtml(fefo.batchNumber)} (${escapeHtml(fefo.expiryDate || '—')})</div>` : ''}
                   </div>
                 </div>
+                ${tierNote ? `<div class="${isSupportive ? 'tone-warning' : 'tone-info'} rounded-lg px-2.5 py-1.5">${escapeHtml(tierNote)}</div>` : ''}
                 <div class="surface-inset p-2 space-y-0.5">
                   <div><strong>الجرعة:</strong> ${escapeHtml(computeDoseGuidance(med, profile))}</div>
                 </div>
@@ -4390,6 +5104,11 @@
           }).join('');
         } else {
           html += `<div class="tone-warning rounded-xl p-3 text-xs">لا يوجد دواء آمن ومتاح في مخزونك حالياً لهذه الحالة.</div>`;
+        }
+
+        if (grp.stewardshipBlocked?.length) {
+          html += `<div class="space-y-1.5 pt-1"><div class="text-xs font-bold" style="color: var(--warning);">محجوب ضمن ترشيد المضادات الحيوية (${grp.stewardshipBlocked.length}):</div>
+            ${grp.stewardshipBlocked.map(({ med, reason }) => `<div class="tone-warning rounded-lg p-2 text-xs"><strong>${escapeHtml(med.tradeName)}</strong> — ${escapeHtml(reason)}</div>`).join('')}</div>`;
         }
 
         if (grp.blockedItems.length) {
@@ -5798,6 +6517,7 @@
 
     function onProfileOrSymptomsChanged() {
       updateAgeAndPregnancyUI();
+      renderTriageCard();
       if (state.lastAssessment && state.activeTab === 'diagnose') {
         if (state.selectedSymptoms.size > 0) runDiagnosis();
         else { state.lastAssessment = null; renderInitialWelcome(); renderBasket(); }
@@ -5863,6 +6583,7 @@
       renderSymptomChips();
       renderSelectedSymptoms();
       renderProfileChips();
+      renderTriageCard();
       renderInitialWelcome();
       updateAgeAndPregnancyUI();
 
@@ -5919,10 +6640,10 @@
       };
 
       $('clearSymptomsBtn').onclick = () => {
-        state.selectedSymptoms.clear(); state.negatedSymptoms.clear();
+        state.selectedSymptoms.clear(); state.negatedSymptoms.clear(); resetTriageState();
         state.lastParsedText = ''; state.lastNlpReport = null;
         $('symptomFreeText').value = '';
-        renderNlpAuditBox(); renderSelectedSymptoms(); renderSymptomChips(); onProfileOrSymptomsChanged();
+        renderNlpAuditBox(); renderSelectedSymptoms(); renderSymptomChips(); renderTriageCard(); onProfileOrSymptomsChanged();
       };
 
       $('resetFormBtn').onclick = async () => {
@@ -5936,14 +6657,14 @@
           if (!ans) return;
           clearBasket = ans === 'clear';
         }
-        state.selectedSymptoms.clear(); state.negatedSymptoms.clear();
+        state.selectedSymptoms.clear(); state.negatedSymptoms.clear(); resetTriageState();
         state.selectedAllergies.clear(); state.selectedConditions.clear();
         state.lastParsedText = ''; state.lastNlpReport = null; state.lastAssessment = null; state.emergencyLoggedId = null;
         $('symptomFreeText').value = ''; $('patientName').value = ''; $('patientAgeValue').value = '28'; $('patientAgeUnit').value = 'years';
         $('patientWeight').value = ''; $('patientGender').value = 'male'; $('isPregnant').checked = false; $('isBreastfeeding').checked = false;
         $('symptomDuration').value = '1-3d'; $('symptomSeverity').value = 'moderate'; $('customAllergyInput').value = '';
         if (clearBasket) { state.basket = []; $('dispenseNotes').value = ''; }
-        updateAgeAndPregnancyUI(); renderNlpAuditBox(); renderSelectedSymptoms(); renderSymptomChips(); renderProfileChips(); renderInitialWelcome(); renderBasket();
+        updateAgeAndPregnancyUI(); renderNlpAuditBox(); renderSelectedSymptoms(); renderSymptomChips(); renderProfileChips(); renderTriageCard(); renderInitialWelcome(); renderBasket();
         showToast('تمت إعادة ضبط النموذج', 'info');
       };
 
